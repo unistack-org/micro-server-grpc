@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"go.unistack.org/micro/v5/codec"
+	codecpb "go.unistack.org/micro-proto/v5/codec"
 	"google.golang.org/grpc/encoding"
 )
 
@@ -31,7 +32,7 @@ func (w *wrapGrpcCodec) String() string {
 }
 
 func (w *wrapGrpcCodec) Marshal(v interface{}, opts ...codec.Option) ([]byte, error) {
-	if m, ok := v.(*codec.Frame); ok {
+	if m, ok := v.(*codecpb.Frame); ok {
 		return m.Data, nil
 	}
 	return w.Codec.Marshal(v)
@@ -41,7 +42,7 @@ func (w *wrapGrpcCodec) Unmarshal(d []byte, v interface{}, opts ...codec.Option)
 	if d == nil || v == nil {
 		return nil
 	}
-	if m, ok := v.(*codec.Frame); ok {
+	if m, ok := v.(*codecpb.Frame); ok {
 		m.Data = d
 		return nil
 	}

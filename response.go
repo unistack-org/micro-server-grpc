@@ -9,12 +9,26 @@ import (
 var _ server.Response = &rpcResponse{}
 
 type rpcResponse struct {
-	header metadata.Metadata
-	codec  codec.Codec
+	payload interface{}
+	codec   codec.Codec
+	header  metadata.Metadata
+	method  string
 }
 
 func (r *rpcResponse) Codec() codec.Codec {
 	return r.codec
+}
+
+func (r *rpcResponse) Method() string {
+	return r.method
+}
+
+func (r *rpcResponse) Header() metadata.Metadata {
+	return r.header
+}
+
+func (r *rpcResponse) Body() interface{} {
+	return r.payload
 }
 
 func (r *rpcResponse) WriteHeader(hdr metadata.Metadata) {
