@@ -2,7 +2,10 @@ package grpc
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,22 +60,60 @@ type TestHandler struct {
 	stats *RequestStats
 }
 
-func (h *TestHandler) Call(ctx context.Context, req *testpb.CallReq, rsp *testpb.CallRsp) error {
+func (h *TestHandler) Call(ctx context.Context, req *testpb.CallReq) (*testpb.CallRsp, error) {
 	h.stats.started.Add(1)
 
 	duration, err := time.ParseDuration(req.Data)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	select {
 	case <-time.After(duration):
 		h.stats.completed.Add(1)
-		return nil
+		return &testpb.CallRsp{Data: req.Data}, nil
 
 	case <-ctx.Done():
 		h.stats.cancelled.Add(1)
-		return status.Errorf(codes.Canceled, "request cancelled: %v", ctx.Err())
+		return nil, status.Errorf(codes.Canceled, "request cancelled: %v", ctx.Err())
+	}
+}
+
+// CallStream is a server-streaming endpoint: echo n messages, where n is parsed
+// from req.Data (default 3).
+func (h *TestHandler) CallStream(ctx context.Context, req *testpb.CallReq, stream testpb.TestService_CallStreamStream) error {
+	n := 3
+	if v, err := strconv.Atoi(req.Data); err == nil && v > 0 {
+		n = v
+	}
+	for i := 0; i < n; i++ {
+		select {
+		case <-ctx.Done():
+			return status.Errorf(codes.Canceled, "stream cancelled: %v", ctx.Err())
+		default:
+		}
+		if err := stream.Send(&testpb.CallRsp{Data: fmt.Sprintf("%s-%d", req.Data, i)}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CallClientStream is a client-streaming endpoint: sums the received ints and
+// returns the total.
+func (h *TestHandler) CallClientStream(ctx context.Context, stream testpb.TestService_CallClientStreamStream) error {
+	var total int
+	for {
+		req, err := stream.Recv()
+		if err == io.EOF {
+			return stream.SendAndClose(&testpb.CallRsp{Data: strconv.Itoa(total)})
+		}
+		if err != nil {
+			return err
+		}
+		if v, perr := strconv.Atoi(req.Data); perr == nil {
+			total += v
+		}
 	}
 }
 
@@ -342,4 +383,50 @@ func createClient(c client.Client, address string) testpb.TestServiceClient {
 		"testservice.grpc",
 		client.NewClientCallOptions(c, client.WithAddress(address)),
 	)
+}
+
+func TestServerStreaming(t *testing.T) {
+	stats := &RequestStats{}
+	h := &TestHandler{stats: stats}
+	svc := startTestService(t, h, 2*time.Second)
+	defer func() { _ = svc.Stop() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stream, err := clientGrpc.CallStream(ctx, &testpb.CallReq{Data: "3"})
+	require.NoError(t, err)
+
+	var got []string
+	for {
+		rsp, err := stream.Recv()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		got = append(got, rsp.Data)
+	}
+
+	require.Equal(t, []string{"3-0", "3-1", "3-2"}, got)
+}
+
+func TestClientStreaming(t *testing.T) {
+	stats := &RequestStats{}
+	h := &TestHandler{stats: stats}
+	svc := startTestService(t, h, 2*time.Second)
+	defer func() { _ = svc.Stop() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stream, err := clientGrpc.CallClientStream(ctx)
+	require.NoError(t, err)
+
+	for _, v := range []string{"1", "2", "3"} {
+		require.NoError(t, stream.Send(&testpb.CallReq{Data: v}))
+	}
+
+	rsp, err := stream.CloseAndRecv()
+	require.NoError(t, err)
+	require.Equal(t, "6", rsp.Data)
 }

@@ -341,52 +341,72 @@ func (s *Server) handler(srv interface{}, stream grpc.ServerStream) error {
 	return err
 }
 
-func (s *Server) processRequest(ctx context.Context, stream grpc.ServerStream, service *service, mtype *methodType, ct string) error {
-	// for {
-	var err error
-	var argv, replyv reflect.Value
-
-	// Decode the argument value.
-	argIsValue := false // if true, need to indirect before calling.
-	if mtype.ArgType.Kind() == reflect.Ptr {
-		argv = reflect.New(mtype.ArgType.Elem())
-	} else {
-		argv = reflect.New(mtype.ArgType)
-		argIsValue = true
+// convertError maps an application error to a gRPC status error,
+// preserving *errors.Error and proto.Message details.
+func (s *Server) convertError(appErr error) error {
+	errStatus, ok := status.FromError(appErr)
+	if ok {
+		return errStatus.Err()
 	}
+	if errStatus = status.FromContextError(appErr); errStatus.Code() != codes.Unknown {
+		return errStatus.Err()
+	}
+	var err error
+	switch verr := appErr.(type) {
+	case *errors.Error:
+		errStatus = status.New(microError(verr), verr.Error())
+	case proto.Message:
+		// user defined error that proto based we can attach it to grpc status
+		errStatus, err = status.New(convertCode(appErr), appErr.Error()).WithDetails(protoadapt.MessageV1Of(verr))
+		if err != nil {
+			return err
+		}
+	default:
+		if s.opts.Logger.V(logger.ErrorLevel) {
+			s.opts.Logger.Error(s.opts.Context, "handler error will not be transferred properly, must return *errors.Error or proto.Message")
+		}
+		// default case user pass own error type that not proto based
+		errStatus = status.New(convertCode(verr), verr.Error())
+	}
+	return errStatus.Err()
+}
 
-	// Unmarshal request
-	if err = stream.RecvMsg(argv.Interface()); err != nil {
+func (s *Server) processRequest(ctx context.Context, stream grpc.ServerStream, service *service, mtype *methodType, ct string) error {
+	// Decode the request.
+	reqv := reflect.New(mtype.ArgType.Elem())
+	if err := stream.RecvMsg(reqv.Interface()); err != nil {
 		return err
 	}
 
-	if argIsValue {
-		argv = argv.Elem()
-	}
-
-	// reply value
-	replyv = reflect.New(mtype.ReplyType.Elem())
-
-	function := mtype.method.Func
-	var returnValues []reflect.Value
-
-	// create a client.Request
+	// create a server.Request
 	r := &rpcRequest{
 		service:     s.opts.Name,
 		contentType: ct,
 		method:      fmt.Sprintf("%s.%s", service.name, mtype.method.Name),
 		endpoint:    fmt.Sprintf("%s.%s", service.name, mtype.method.Name),
-		payload:     argv.Interface(),
+		payload:     reqv.Interface(),
 	}
-	// define the handler func
-	fn := func(ctx context.Context, req server.Request, rsp interface{}) (err error) {
-		returnValues = function.Call([]reflect.Value{service.rcvr, mtype.prepareContext(ctx), argv, reflect.ValueOf(rsp)})
 
-		// The return value for the method is an error.
-		if rerr := returnValues[0].Interface(); rerr != nil {
-			err = rerr.(error)
+	// response carrier passed to the hook chain; Body() is populated after the call.
+	rsp := &rpcResponse{
+		header: metadata.New(0),
+		method: r.method,
+	}
+
+	function := mtype.method.Func
+
+	// define the handler func: Call(ctx, req) (rsp, error)
+	fn := func(ctx context.Context, req server.Request, rsp any) (err error) {
+		returnValues := function.Call([]reflect.Value{service.rcvr, mtype.prepareContext(ctx), reqv})
+
+		if len(returnValues) == 2 {
+			if rv := returnValues[0]; rv.IsValid() && !rv.IsNil() {
+				rsp.(*rpcResponse).body = rv.Interface()
+			}
+			if rerr := returnValues[1].Interface(); rerr != nil {
+				err = rerr.(error)
+			}
 		}
-
 		return err
 	}
 
@@ -396,60 +416,24 @@ func (s *Server) processRequest(ctx context.Context, stream grpc.ServerStream, s
 		}
 	})
 
-	statusCode := codes.OK
-	statusDesc := ""
 	// execute the handler
-	appErr := fn(ctx, r, replyv.Interface())
+	appErr := fn(ctx, r, rsp)
 	if md := getResponseMetadata(ctx); len(md) > 0 {
-		if err = stream.SendHeader(md.AsHTTP2()); err != nil {
+		if err := stream.SendHeader(md.AsHTTP2()); err != nil {
 			return err
 		}
 	}
 	if appErr != nil {
-		var err error
-		var errStatus *status.Status
-		var ok bool
-		errStatus, ok = status.FromError(appErr)
-		if ok {
-			return errStatus.Err()
-		}
-		if errStatus = status.FromContextError(appErr); errStatus.Code() != codes.Unknown {
-			return errStatus.Err()
-		}
-		switch verr := appErr.(type) {
-		case *errors.Error:
-			statusCode = microError(verr)
-			statusDesc = verr.Error()
-			errStatus = status.New(statusCode, statusDesc)
-		case proto.Message:
-			// user defined error that proto based we can attach it to grpc status
-			statusCode = convertCode(appErr)
-			statusDesc = appErr.Error()
-			errStatus, err = status.New(statusCode, statusDesc).WithDetails(protoadapt.MessageV1Of(verr))
-			if err != nil {
-				return err
-			}
-		default:
-			s.mu.RLock()
-			config := s.opts
-			s.mu.RUnlock()
-			if config.Logger.V(logger.ErrorLevel) {
-				config.Logger.Error(config.Context, "handler error will not be transferred properly, must return *errors.Error or proto.Message")
-			}
-			// default case user pass own error type that not proto based
-			statusCode = convertCode(verr)
-			statusDesc = verr.Error()
-			errStatus = status.New(statusCode, statusDesc)
-		}
-
-		return errStatus.Err()
+		return s.convertError(appErr)
 	}
 
-	if err := stream.SendMsg(replyv.Interface()); err != nil {
-		return err
+	if rsp.body != nil {
+		if err := stream.SendMsg(rsp.body); err != nil {
+			return err
+		}
 	}
 
-	return status.New(statusCode, statusDesc).Err()
+	return status.New(codes.OK, "").Err()
 }
 
 func (s *Server) processStream(ctx context.Context, stream grpc.ServerStream, service *service, mtype *methodType, ct string) error {
@@ -469,11 +453,24 @@ func (s *Server) processStream(ctx context.Context, stream grpc.ServerStream, se
 	}
 
 	function := mtype.method.Func
-	var returnValues []reflect.Value
+	streamVal := reflect.ValueOf(ss)
 
-	// Invoke the method, providing a new value for the reply.
-	fn := func(ctx context.Context, req server.Request, stream interface{}) error {
-		returnValues = function.Call([]reflect.Value{service.rcvr, mtype.prepareContext(ctx), reflect.ValueOf(stream)})
+	// Server-streaming handlers receive the first request message:
+	// Call(ctx, req, stream) error. Client-streaming/bidi take Call(ctx, stream) error.
+	var args []reflect.Value
+	if mtype.serverStream {
+		reqv := reflect.New(mtype.ArgType.Elem())
+		if err := stream.RecvMsg(reqv.Interface()); err != nil {
+			return err
+		}
+		args = []reflect.Value{service.rcvr, mtype.prepareContext(ctx), reqv, streamVal}
+	} else {
+		args = []reflect.Value{service.rcvr, mtype.prepareContext(ctx), streamVal}
+	}
+
+	// Invoke the method.
+	fn := func(ctx context.Context, req server.Request, stream any) error {
+		returnValues := function.Call(args)
 		if err := returnValues[0].Interface(); err != nil {
 			return err.(error)
 		}
@@ -487,9 +484,6 @@ func (s *Server) processStream(ctx context.Context, stream grpc.ServerStream, se
 		}
 	})
 
-	statusCode := codes.OK
-	statusDesc := ""
-
 	appErr := fn(ctx, r, ss)
 	if md := getResponseMetadata(ctx); len(md) > 0 {
 		if err := stream.SendHeader(md.AsHTTP2()); err != nil {
@@ -497,43 +491,10 @@ func (s *Server) processStream(ctx context.Context, stream grpc.ServerStream, se
 		}
 	}
 	if appErr != nil {
-		var err error
-		var errStatus *status.Status
-		var ok bool
-		errStatus, ok = status.FromError(appErr)
-		if ok {
-			return errStatus.Err()
-		}
-		if errStatus = status.FromContextError(appErr); errStatus.Code() != codes.Unknown {
-			return errStatus.Err()
-		}
-		switch verr := appErr.(type) {
-		case *errors.Error:
-			statusCode = microError(verr)
-			statusDesc = verr.Error()
-			errStatus = status.New(statusCode, statusDesc)
-		case proto.Message:
-			// user defined error that proto based we can attach it to grpc status
-			statusCode = convertCode(appErr)
-			statusDesc = appErr.Error()
-			errStatus, err = status.New(statusCode, statusDesc).WithDetails(protoadapt.MessageV1Of(verr))
-			if err != nil {
-				return err
-			}
-		default:
-			if s.opts.Logger.V(logger.ErrorLevel) {
-				s.opts.Logger.Error(s.opts.Context, "handler error will not be transferred properly, must return *errors.Error or proto.Message")
-			}
-			// default case user pass own error type that not proto based
-			statusCode = convertCode(verr)
-			statusDesc = verr.Error()
-			errStatus = status.New(statusCode, statusDesc)
-		}
-
-		return errStatus.Err()
+		return s.convertError(appErr)
 	}
 
-	return status.New(statusCode, statusDesc).Err()
+	return status.New(codes.OK, "").Err()
 }
 
 func (s *Server) Options() server.Options {

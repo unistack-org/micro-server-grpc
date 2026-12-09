@@ -7,6 +7,12 @@ option go_package = "./;testpb";
 
 service TestService {
   rpc Call(CallReq) returns (CallRsp);
+
+  // server-streaming
+  rpc CallStream(CallReq) returns (stream CallRsp);
+
+  // client-streaming
+  rpc CallClientStream(stream CallReq) returns (CallRsp);
 }
 
 message CallReq {
